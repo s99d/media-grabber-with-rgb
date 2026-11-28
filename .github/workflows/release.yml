@@ -1,0 +1,113 @@
+name: Build and release
+
+# Pull requests into main: build and test on Windows. Nothing is published from a pull request.
+#
+# Releases: build and test on Windows and, only if that succeeds, publish Media-Grabber.exe on a
+# GitHub release with generated notes. A release starts in either of two ways:
+#   1. A tag starting with "v" is pushed (for example v0.2.0).
+#   2. A commit on main or rgb-theme-and-paste-button has a RELEASE_VERSION file naming a
+#      version (for example v0.2.0) that has no release with the exe yet. The workflow then
+#      creates the tag on the commit it just built.
+# A version that already has a release with the exe is left untouched.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, rgb-theme-and-paste-button]
+    tags: ["v*"]
+  workflow_dispatch:
+
+# One run per pull request, branch or tag at a time. A newer push to a PR cancels its outdated
+# build, but other runs are never cancelled, so a release can't be interrupted halfway.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/media-grabber.exe dist/Media-Grabber.exe
+
+      - name: Keep the build as a download
+        uses: actions/upload-artifact@v4
+        with:
+          name: Media-Grabber-windows
+          path: dist/Media-Grabber.exe
+          if-no-files-found: error
+
+  release:
+    # Only for pushes (never a pull request), and only after the Windows job succeeded.
+    needs: windows
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get the compiled exe
+        uses: actions/download-artifact@v4
+        with:
+          name: Media-Grabber-windows
+          path: dist
+
+      - name: Work out whether there is something to release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="$GITHUB_REF_NAME"
+          elif [[ -f RELEASE_VERSION ]]; then
+            version="$(head -n1 RELEASE_VERSION | tr -d '[:space:]')"
+          else
+            echo "No RELEASE_VERSION file on this commit, so there is nothing to release."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          if [[ ! "$version" =~ $re ]]; then
+            echo "::error::'$version' is not a version like v0.2.0"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "$version" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null | grep -qx 'Media-Grabber.exe'; then
+            echo "A release for $version already has Media-Grabber.exe, leaving it alone."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Publishing $version."
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish release
+        if: steps.plan.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.plan.outputs.version }}
+          name: Media Grabber ${{ steps.plan.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: dist/Media-Grabber.exe
+          generate_release_notes: true
+          fail_on_unmatched_files: true
